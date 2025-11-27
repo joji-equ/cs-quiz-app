@@ -6,69 +6,112 @@ import json
 import random
 import os
 import hashlib
-import bcrypt
-from dotenv import load_dotenv
-from json_repair import repair_json
+from datetime import datetime
+import requests
+from urllib.parse import urlencode
 
 # ----------------------------
-# Load environment & configure
+# Load secrets (from Streamlit Cloud or .env)
 # ----------------------------
-load_dotenv()
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
+REDIRECT_URI = os.getenv("REDIRECT_URI")
 GOOGLE_API_KEY = os.getenv("GEMINI_API_KEY")
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
 
-if not GOOGLE_API_KEY:
-    st.error("❌ GEMINI_API_KEY not found in .env file!")
+# Validate required secrets
+if not all([GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, REDIRECT_URI, GOOGLE_API_KEY]):
+    st.error("❌ Missing required secrets. Please configure them in Streamlit Cloud.")
     st.stop()
 
+# Initialize Gemini
 try:
     genai.configure(api_key=GOOGLE_API_KEY)
-    model = genai.GenerativeModel("gemini-2.5-flash")
+    model = genai.GenerativeModel("gemini-2.5-flash")  # ✅ Fixed model name
 except Exception as e:
     st.error(f"Failed to initialize Gemini: {e}")
     st.stop()
 
 # ----------------------------
-# Authentication
+# Google OAuth Login Logic
 # ----------------------------
-def check_password(username, password):
-    if username != ADMIN_USERNAME:
-        return False
-    if not ADMIN_PASSWORD_HASH:
-        return False
-    return bcrypt.checkpw(password.encode('utf-8'), ADMIN_PASSWORD_HASH.encode('utf-8'))
+def login_with_google():
+    # Step 1: Handle callback from Google (when ?code=... is in URL)
+    if "code" in st.query_params:
+        code = st.query_params["code"]
+        try:
+            # Exchange code for tokens
+            token_url = "https://oauth2.googleapis.com/token"
+            payload = {
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": REDIRECT_URI
+            }
+            token_res = requests.post(token_url, data=payload)
+            token_res.raise_for_status()
+            tokens = token_res.json()
 
-def login_form():
-    st.title("🔐 Login to CS Quiz Generator")
-    st.markdown("Enter your credentials to access the quiz dashboard.")
-    with st.form("login_form"):
-        username = st.text_input("Username", placeholder="e.g., admin")
-        password = st.text_input("Password", type="password", placeholder="••••••••")
-        submit = st.form_submit_button("🔑 Login")
-        
-        if submit:
-            if check_password(username, password):
-                st.session_state["logged_in"] = True
-                st.session_state["username"] = username
-                st.success("✅ Login successful! Redirecting...")
-                st.rerun()
-            else:
-                st.error("❌ Invalid username or password. Please try again.")
+            # Get user info
+            user_res = requests.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {tokens['access_token']}"}
+            )
+            user_res.raise_for_status()
+            user_info = user_res.json()
+
+            # Save user session
+            st.session_state["logged_in"] = True
+            st.session_state["username"] = user_info.get("name", "User")
+            st.session_state["user_email"] = user_info.get("email", "")
+            st.session_state["picture"] = user_info.get("picture", "")
+
+            # Clear URL params
+            st.query_params.clear()
+            st.rerun()
+        except Exception as e:
+            st.error(f"Login failed: {e}")
+            return
+
+    # Step 2: Show login button
+    auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "response_type": "code",
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "scope": "openid email profile",
+        "access_type": "offline",
+        "prompt": "select_account"
+    })
+    st.markdown(f'''
+    <div style="text-align:center; margin-top: 2rem;">
+        <a href="{auth_url}" target="_self">
+            <button style="background-color:#4285F4; color:white; padding:12px 24px; 
+                          border:none; border-radius:6px; font-size:16px; cursor:pointer;
+                          box-shadow: 0 2px 5px rgba(0,0,0,0.2);">
+                🔐 Continue with Google
+            </button>
+        </a>
+    </div>
+    ''', unsafe_allow_html=True)
 
 # ----------------------------
-# Require authentication
+# Authentication Gate
 # ----------------------------
 if "logged_in" not in st.session_state or not st.session_state["logged_in"]:
-    login_form()
+    st.set_page_config(page_title="Login - CS Quiz Generator", layout="centered")
+    st.markdown("<h1 style='text-align: center;'>🧠 CS Quiz Generator</h1>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center;'>AI-powered quizzes for Computer Science topics</p>", unsafe_allow_html=True)
+    login_with_google()
     st.stop()
 
 # ----------------------------
-# Logout & user info in sidebar
+# Logout & User Info in Sidebar
 # ----------------------------
 with st.sidebar:
-    st.image("https://cdn-icons-png.flaticon.com/512/860/860792.png", width=40)
+    if "picture" in st.session_state and st.session_state["picture"]:
+        st.image(st.session_state["picture"], width=40)
     st.write(f"👤 **{st.session_state['username']}**")
+    st.caption(f"{st.session_state['user_email']}")
     if st.button("🚪 Logout", use_container_width=True):
         st.session_state.clear()
         st.rerun()
@@ -80,6 +123,12 @@ with st.sidebar:
     3. Select answers & click **Submit**  
     4. Get instant feedback & score!
     """)
+
+# ----------------------------
+# Initialize user-specific history
+# ----------------------------
+if "quiz_history" not in st.session_state:
+    st.session_state.quiz_history = []
 
 # ----------------------------
 # Constants
@@ -96,7 +145,7 @@ CS_TOPICS = [
 ]
 
 # ----------------------------
-# Helper Functions
+# Helper Functions (PDF, AI, etc.)
 # ----------------------------
 def extract_text_from_pdf(pdf_file):
     text = ""
@@ -106,7 +155,7 @@ def extract_text_from_pdf(pdf_file):
                 page_text = page.extract_text()
                 if page_text:
                     text += page_text + "\n"
-        return text[:8000]  # Stay within token limits
+        return text[:8000]
     except Exception as e:
         st.error(f"Error reading PDF: {e}")
         return ""
@@ -130,6 +179,7 @@ def parse_ai_response(response_text):
         try:
             parsed = json.loads(json_str)
         except json.JSONDecodeError:
+            from json_repair import repair_json
             try:
                 repaired = repair_json(json_str, return_objects=True)
                 if isinstance(repaired, (dict, list)):
@@ -232,7 +282,7 @@ Expected format:
         st.error(f"Auto-quiz generation failed: {e}")
         return {"questions": []}
 
-def display_interactive_quiz(quiz_data, key_prefix="quiz"):
+def display_interactive_quiz(quiz_data, key_prefix="quiz", topic="Unknown", quiz_type="Auto"):
     if not isinstance(quiz_data, dict):
         st.error("Internal error: quiz data is not a dictionary.")
         return
@@ -242,12 +292,10 @@ def display_interactive_quiz(quiz_data, key_prefix="quiz"):
         st.warning("No questions were generated.")
         return
 
-    # Initialize or retrieve user answers
     if f"{key_prefix}_user_answers" not in st.session_state:
         st.session_state[f"{key_prefix}_user_answers"] = [None] * len(questions)
     user_answers = st.session_state[f"{key_prefix}_user_answers"]
 
-    # Save quiz data for submission
     st.session_state[f"{key_prefix}_quiz_data"] = quiz_data
 
     for i, q in enumerate(questions, 1):
@@ -284,11 +332,27 @@ def display_interactive_quiz(quiz_data, key_prefix="quiz"):
             st.write("⚠️ Invalid question format.")
         st.divider()
 
-    # Submit button
     if st.button(f"✅ Submit Answers", key=f"{key_prefix}_submit", use_container_width=True):
         st.session_state[f"{key_prefix}_submitted"] = True
 
-    # Show feedback if submitted
+        # Calculate score
+        correct_count = 0
+        for i, q in enumerate(questions, 1):
+            user_ans = user_answers[i-1]
+            correct_ans = q.get("answer", "")
+            if user_ans == correct_ans:
+                correct_count += 1
+
+        score_str = f"{correct_count}/{len(questions)}"
+
+        # Save to history
+        st.session_state.quiz_history.append({
+            "type": quiz_type,
+            "topic": topic,
+            "score": score_str,
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M")
+        })
+
     if st.session_state.get(f"{key_prefix}_submitted", False):
         correct_count = 0
         for i, q in enumerate(questions, 1):
@@ -310,7 +374,29 @@ def display_interactive_quiz(quiz_data, key_prefix="quiz"):
             st.balloons()
 
 # ----------------------------
-# Main App UI (Only visible after login)
+# Sidebar: Quiz History
+# ----------------------------
+with st.sidebar:
+    st.divider()
+    st.subheader("📚 Your Quiz History")
+    if st.session_state.quiz_history:
+        for entry in reversed(st.session_state.quiz_history[-5:]):  # Show last 5
+            st.markdown(
+                f"""
+                **{entry['type']}** | `{entry['score']}`  
+                _{entry['topic']}_  
+                _{entry['time']}_  
+                """
+            )
+            st.divider()
+        if st.button("🗑️ Clear History", use_container_width=True):
+            st.session_state.quiz_history = []
+            st.rerun()
+    else:
+        st.info("No quiz attempts yet.")
+
+# ----------------------------
+# Main App UI
 # ----------------------------
 st.set_page_config(page_title="CS Quiz Generator", layout="wide")
 st.title("🧠 AI-Powered Computer Science Quiz Generator")
@@ -337,7 +423,12 @@ if uploaded_file:
         else:
             quiz = st.session_state[quiz_key]
 
-        display_interactive_quiz(quiz, key_prefix=quiz_key)
+        display_interactive_quiz(
+            quiz,
+            key_prefix=quiz_key,
+            topic=f"Uploaded PDF ({file_hash})",
+            quiz_type="PDF"
+        )
     else:
         st.error("❌ Could not extract text. Please use a text-based PDF.")
 
@@ -348,6 +439,8 @@ st.markdown("_New quiz every time you reload the page!_")
 if "auto_topic" not in st.session_state:
     st.session_state.auto_topic = random.choice(CS_TOPICS)
     st.session_state.pop("auto_quiz", None)
+    st.session_state.pop("auto_submitted", None)
+    st.session_state.pop("auto_user_answers", None)
 
 if st.button("🔄 Generate New Topic", use_container_width=True):
     st.session_state.auto_topic = random.choice(CS_TOPICS)
@@ -362,4 +455,9 @@ if "auto_quiz" not in st.session_state:
     with st.spinner(f"Generating quiz on '{st.session_state.auto_topic}'..."):
         st.session_state.auto_quiz = generate_quiz_from_topic(st.session_state.auto_topic)
 
-display_interactive_quiz(st.session_state.auto_quiz, key_prefix="auto")
+display_interactive_quiz(
+    st.session_state.auto_quiz,
+    key_prefix="auto",
+    topic=st.session_state.auto_topic,
+    quiz_type="Auto"
+)
